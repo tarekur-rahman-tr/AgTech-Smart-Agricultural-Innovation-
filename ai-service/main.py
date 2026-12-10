@@ -1,95 +1,175 @@
 
+import json
 from contextlib import asynccontextmanager
 from io import BytesIO
+from pathlib import Path
+
+import torch
+import torch.nn as nn
+from torchvision import models, transforms
 
 from fastapi import FastAPI, UploadFile, File, Form, HTTPException
 from PIL import Image, UnidentifiedImageError
-from transformers import pipeline
 
 
-classifier = None
+# -----------------------------
+# Configuration
+# -----------------------------
 
-MODEL_NAME = "neghani/plantvillage-resnet18"
-CONFIDENCE_THRESHOLD = 0.50
+BASE_DIR = Path(__file__).resolve().parent
+MODEL_DIR = BASE_DIR / "agtech_rice_model"
 
-SUPPORTED_CROPS = {
-    "Apple": "Apple___",
-    "Blueberry": "Blueberry___",
-    "Cherry": "Cherry_(including_sour)___",
-    "Corn": "Corn_(maize)___",
-    "Grape": "Grape___",
-    "Orange": "Orange___",
-    "Peach": "Peach___",
-    "Bell Pepper": "Pepper,_bell___",
-    "Potato": "Potato___",
-    "Raspberry": "Raspberry___",
-    "Soybean": "Soybean___",
-    "Squash": "Squash___",
-    "Strawberry": "Strawberry___",
-    "Tomato": "Tomato___"
-}
+MODEL_PATH = MODEL_DIR / "best_model.pth"
+CONFIG_PATH = MODEL_DIR / "model_config.json"
+CLASSES_PATH = MODEL_DIR / "class_names.json"
 
+CONFIDENCE_THRESHOLD = 0.60
+
+model = None
+class_names = []
+
+
+# -----------------------------
+# Image preprocessing
+# -----------------------------
+
+preprocess = transforms.Compose([
+    transforms.Resize((224, 224)),
+    transforms.ToTensor(),
+    transforms.Normalize(
+        mean=[0.485, 0.456, 0.406],
+        std=[0.229, 0.224, 0.225]
+    )
+])
+
+
+# -----------------------------
+# Load trained model
+# -----------------------------
+
+def load_model():
+
+    global model, class_names
+
+    if not MODEL_PATH.exists():
+        raise FileNotFoundError(f"Model not found: {MODEL_PATH}")
+
+    with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+        config = json.load(f)
+
+    with open(CLASSES_PATH, "r", encoding="utf-8") as f:
+        class_names = json.load(f)
+
+    if config["architecture"] != "efficientnet_b0":
+        raise ValueError("Unsupported model architecture")
+
+    if config["num_classes"] != len(class_names):
+        raise ValueError("Model class count does not match class_names.json")
+
+    if config["image_size"] != 224:
+        raise ValueError("Unexpected image size")
+
+    torch.set_num_threads(1)
+
+    model = models.efficientnet_b0(weights=None)
+
+    model.classifier[1] = nn.Linear(
+        model.classifier[1].in_features,
+        len(class_names)
+    )
+
+    state_dict = torch.load(
+        MODEL_PATH,
+        map_location="cpu",
+        weights_only=True
+    )
+
+    model.load_state_dict(state_dict)
+    model.eval()
+
+    print("AgTech Rice Disease Model loaded successfully!")
+    print("Classes:", class_names)
+
+
+# -----------------------------
+# FastAPI lifecycle
+# -----------------------------
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global classifier
 
-    print("Loading Plant Disease AI model...")
-
-    classifier = pipeline(
-        "image-classification",
-        model=MODEL_NAME,
-        revision="v1.2",
-        device=-1
-    )
-
-    print("Plant Disease AI model loaded!")
+    load_model()
 
     yield
 
 
 app = FastAPI(
-    title="AgTech Plant Disease AI",
+    title="AgTech Rice Disease Detection API",
+    version="2.0.0",
     lifespan=lifespan
 )
 
 
+# -----------------------------
+# Home
+# -----------------------------
+
 @app.get("/")
 def home():
-    return {"message": "AgTech AI Service is running"}
 
+    return {
+        "message": "AgTech Rice Disease AI is running",
+        "model": "EfficientNet-B0",
+        "classes": class_names
+    }
+
+
+# -----------------------------
+# Health check
+# -----------------------------
 
 @app.get("/health")
 def health():
+
     return {
         "status": "healthy",
-        "model_loaded": classifier is not None
+        "model_loaded": model is not None,
+        "classes": class_names
     }
 
+
+# -----------------------------
+# Supported crops
+# -----------------------------
 
 @app.get("/crops")
 def crops():
+
     return {
-        "crops": list(SUPPORTED_CROPS.keys())
+        "crops": ["Rice"]
     }
 
+
+# -----------------------------
+# Rice disease prediction
+# -----------------------------
 
 @app.post("/predict")
 async def predict(
     image: UploadFile = File(...),
-    crop: str = Form(...)
+    crop: str = Form(default="Rice")
 ):
 
-    if classifier is None:
+    if model is None:
         raise HTTPException(
             status_code=503,
             detail="AI model is not ready"
         )
 
-    if crop not in SUPPORTED_CROPS:
+    if crop.strip().lower() != "rice":
         raise HTTPException(
             status_code=400,
-            detail="Unsupported crop selection"
+            detail="Currently only rice disease detection is supported."
         )
 
     if image.content_type not in [
@@ -99,7 +179,7 @@ async def predict(
     ]:
         raise HTTPException(
             status_code=400,
-            detail="Only JPG, PNG or WebP images are allowed"
+            detail="Only JPG, PNG or WebP images are allowed."
         )
 
     image_bytes = await image.read()
@@ -107,7 +187,7 @@ async def predict(
     if len(image_bytes) > 5 * 1024 * 1024:
         raise HTTPException(
             status_code=413,
-            detail="Image must be smaller than 5 MB"
+            detail="Image must be smaller than 5 MB."
         )
 
     try:
@@ -118,57 +198,45 @@ async def predict(
     except (UnidentifiedImageError, OSError):
         raise HTTPException(
             status_code=400,
-            detail="Invalid image file"
+            detail="Invalid image file."
         )
 
-    all_predictions = classifier(
-        leaf_image,
-        top_k=None
-    )
+    input_tensor = preprocess(leaf_image).unsqueeze(0)
 
-    crop_prefix = SUPPORTED_CROPS[crop]
+    with torch.inference_mode():
+        outputs = model(input_tensor)
+        probabilities = torch.softmax(outputs, dim=1)[0]
 
-    predictions = [
-        item for item in all_predictions
-        if item["label"].startswith(crop_prefix)
+    top_indices = torch.argsort(
+        probabilities,
+        descending=True
+    )[:3].tolist()
+
+    top_predictions = [
+        {
+            "label": class_names[index],
+            "confidence": round(
+                float(probabilities[index]) * 100, 2
+            )
+        }
+        for index in top_indices
     ]
 
-    if not predictions:
-        raise HTTPException(
-            status_code=422,
-            detail="No matching predictions found for this crop."
-        )
-
-    predictions.sort(
-        key=lambda item: item["score"],
-        reverse=True
-    )
-
-    predictions = predictions[:3]
-
-    top_prediction = predictions[0]
-    confidence = float(top_prediction["score"])
+    top_prediction = top_predictions[0]
+    confidence = top_prediction["confidence"]
 
     is_confident = confidence >= CONFIDENCE_THRESHOLD
 
     return {
         "success": True,
-        "crop": crop,
+        "crop": "Rice",
         "status": "detected" if is_confident else "not_sure",
         "disease": top_prediction["label"] if is_confident else None,
-        "confidence": round(confidence * 100, 2),
+        "confidence": confidence,
         "message": (
             "Prediction generated. Please confirm with an agricultural expert."
             if is_confident
-            else "Not sure. Please upload a clearer leaf image or consult an agricultural expert."
+            else "The prediction is uncertain. Please upload a clearer rice leaf image or consult an agricultural expert."
         ),
-        "predictions": [
-            {
-                "label": item["label"],
-                "confidence": round(
-                    float(item["score"]) * 100, 2
-                )
-            }
-            for item in predictions
-        ]
+        "predictions": top_predictions
     }

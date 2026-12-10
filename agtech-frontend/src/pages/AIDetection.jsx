@@ -6,22 +6,7 @@ import Loader from '../components/Loader.jsx';
 
 const TYPES = ['image/jpeg', 'image/png', 'image/webp'];
 
-const CROPS = [
-  'Apple',
-  'Blueberry',
-  'Cherry',
-  'Corn',
-  'Grape',
-  'Orange',
-  'Peach',
-  'Bell Pepper',
-  'Potato',
-  'Raspberry',
-  'Soybean',
-  'Squash',
-  'Strawberry',
-  'Tomato'
-];
+const CROPS = ['Rice'];
 
 export default function AIDetection() {
   const [file, setFile] = useState(null);

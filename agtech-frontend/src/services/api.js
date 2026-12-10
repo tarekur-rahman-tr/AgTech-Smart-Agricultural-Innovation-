@@ -149,20 +149,11 @@ export const getWeather = (district) =>
 export const districts = mock.districts;
 
 // ---- AI detection ----
-export const detectDisease = (file, crop) => run(
-  () => ({
-    success: true,
-    crop,
-    status: 'not_sure',
-    disease: null,
-    confidence: 0,
-    message: 'Mock detection is not available.',
-    predictions: []
-  }),
-  () => {
-    const form = new FormData();
-    form.append('image', file);
-    form.append('crop', crop);
-    return http.post('/detect', form);
-  }
-);
+export const detectDisease = async (file, crop) => {
+  const form = new FormData();
+  form.append('image', file);
+  form.append('crop', crop);
+
+  const response = await http.post('/detect', form);
+  return response.data;
+};

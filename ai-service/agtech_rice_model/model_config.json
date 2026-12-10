@@ -1,0 +1,7 @@
+{
+    "architecture": "efficientnet_b0",
+    "num_classes": 5,
+    "image_size": 224,
+    "normalization": "imagenet",
+    "framework": "pytorch"
+}
